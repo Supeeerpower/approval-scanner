@@ -9,7 +9,7 @@ import { OutputJournal } from '../persist/journal.js';
 import { MongoEventSink } from '../persist/mongo.js';
 import { RpcClient } from '../rpc/client.js';
 import { computeBackoffMs, EndpointRotator } from '../rpc/rotator.js';
-import { ScanAbort, isFatalFsError, isScanAbort, mapPool, noopLogger, sleep as defaultSleep } from '../util.js';
+import { ScanAbort, isFatalFsError, isScanAbort, noopLogger, sleep as defaultSleep } from '../util.js';
 import {
   clampChunk,
   confirmedHead,
@@ -19,6 +19,11 @@ import {
 } from './chunkPlanner.js';
 import { APPROVAL_TOPIC, decodeApprovalLog } from './decoder.js';
 import { resumeCursor } from './resume.js';
+import {
+  assignBlockTimestamps,
+  estimateCredits,
+  refineAnchors,
+} from './timestamps.js';
 
 export async function runScan(opts) {
   const config = opts.config;
@@ -123,12 +128,17 @@ export async function runScan(opts) {
       chunkSize: config.chunkSize,
       confirmations: config.confirmations,
       sqlite: config.sqlite,
-      fetchTimestamps: config.fetchTimestamps,
+      timestampMode: config.timestampMode,
       logFilterMode: config.logFilterMode,
       mongoDatabase: config.mongo?.database ?? null,
       mongoPartition: config.mongo?.partition ?? null,
       mongoBatchSize: config.mongo?.batchSize ?? null,
-    }, 'scanner started');
+      ...estimateCredits({
+        timestampMode: config.timestampMode,
+        chunkSize: config.chunkSize,
+        pollIntervalMs: config.pollIntervalMs,
+      }),
+    }, 'infura credit estimate');
 
     const ctx = {
       config,
@@ -152,6 +162,8 @@ export async function runScan(opts) {
         config.chunkSize,
       ),
       smallStreak: 0,
+      timestampAnchor: null,
+      timestampRate: null,
       tokensByAddress: new Map(config.tokens.map((token) => [token.address.toLowerCase(), token])),
     };
 
@@ -193,16 +205,28 @@ async function scanOnce(ctx) {
 
 async function follow(ctx) {
   let polls = 0;
+  let knownSafeHead = null;
   for (;;) {
     if (ctx.signal?.aborted) throw new ScanAbort();
-    const tip = fromHex(await ctx.client.getBlockNumber());
-    const safeHead = confirmedHead(tip, ctx.config.confirmations);
-    ctx.logger.info({ tip, safeHead, poll: polls + 1 }, 'polled head');
-    const stopped = await scanForward(ctx, safeHead);
-    polls += 1;
+    const behind = knownSafeHead != null && (knownSafeHead - ctx.cursor) > ctx.chunkSize;
+    if (!behind) {
+      const tip = fromHex(await ctx.client.getBlockNumber());
+      knownSafeHead = confirmedHead(tip, ctx.config.confirmations);
+      polls += 1;
+      ctx.logger.info({ tip, safeHead: knownSafeHead, poll: polls }, 'polled head');
+    } else {
+      ctx.logger.info({
+        safeHead: knownSafeHead,
+        cursor: ctx.cursor,
+        chunkSize: ctx.chunkSize,
+      }, 'more than one chunk behind; scanning toward the last known head');
+    }
+    const stopped = await scanForward(ctx, knownSafeHead);
     if (stopped) return true;
-    if (ctx.opts.stopAfterPolls != null && polls >= ctx.opts.stopAfterPolls) return false;
-    await ctx.sleepFn(ctx.config.pollIntervalMs, ctx.signal);
+    if (ctx.cursor >= knownSafeHead) {
+      if (ctx.opts.stopAfterPolls != null && polls >= ctx.opts.stopAfterPolls) return false;
+      await ctx.sleepFn(ctx.config.pollIntervalMs, ctx.signal);
+    }
   }
 }
 
@@ -413,16 +437,7 @@ async function fetchAndPersist(ctx, range) {
     });
   }
 
-  let timestamps = null;
-  if (ctx.config.fetchTimestamps && logs.length > 0 && logs.length <= ctx.config.maxBufferedEvents) {
-    timestamps = await loadTimestamps(ctx, logs);
-  } else if (ctx.config.fetchTimestamps && logs.length > ctx.config.maxBufferedEvents) {
-    ctx.logger.warn({
-      events: logs.length,
-      maxBufferedEvents: ctx.config.maxBufferedEvents,
-    }, 'skipping timestamps for this chunk so the decoded events are not held in memory');
-  }
-
+  const stamps = await stampChunk(ctx, range, logs);
   if (ctx.journal) await ctx.journal.beginChunk();
   let eventCount = 0;
   try {
@@ -442,7 +457,9 @@ async function fetchAndPersist(ctx, range) {
         ctx.metrics.skipped += 1;
         continue;
       }
-      decoded.timestamp = timestamps?.get(decoded.blockNumber) ?? null;
+      const stamp = stamps.get(decoded.blockNumber);
+      decoded.timestamp = stamp?.timestamp ?? null;
+      decoded.timestampSource = stamp?.timestampSource ?? null;
       await ctx.mongo.writeEvent(decoded, token);
       if (ctx.journal) await ctx.journal.writeEvent(decoded);
       eventCount += 1;
@@ -475,9 +492,46 @@ async function fetchAndPersist(ctx, range) {
   }
 }
 
-async function loadTimestamps(ctx, logs) {
-  const blocks = [];
+async function stampChunk(ctx, range, logs) {
+  const mode = ctx.config.timestampMode;
+  const blocks = uniqueBlocks(logs);
+  if (mode === 'none' || blocks.length === 0) return new Map();
+  if (mode === 'exact') return loadExactTimestamps(ctx, blocks);
+  try {
+    const resolved = await refineAnchors({
+      fromBlock: range.fromBlock,
+      toBlock: range.toBlock,
+      cached: ctx.timestampAnchor,
+      spacing: ctx.config.timestampAnchorSpacing,
+      previousRate: ctx.timestampRate,
+      fetchTimes: (requested) => fetchAnchorTimes(ctx, requested),
+    });
+    if (resolved.failed || resolved.anchors.length === 0) {
+      ctx.logger.warn({
+        fromBlock: range.fromBlock,
+        toBlock: range.toBlock,
+      }, 'anchor timestamp fetch failed; events in this chunk are undated and can be backfilled later');
+      return new Map();
+    }
+    const right = resolved.anchors.at(-1);
+    ctx.timestampAnchor = right ? { block: right.block, time: right.time } : ctx.timestampAnchor;
+    ctx.timestampRate = resolved.previousRate;
+    if (right) ctx.highestSeenBlock = Math.max(ctx.highestSeenBlock ?? 0, right.block);
+    return assignBlockTimestamps(blocks, resolved.anchors);
+  } catch (error) {
+    if (isScanAbort(error)) throw error;
+    ctx.logger.warn({
+      err: error.message,
+      fromBlock: range.fromBlock,
+      toBlock: range.toBlock,
+    }, 'anchor timestamp fetch failed; events in this chunk are undated and can be backfilled later');
+    return new Map();
+  }
+}
+
+function uniqueBlocks(logs) {
   const seen = new Set();
+  const blocks = [];
   for (const log of logs) {
     if (!log || log.removed === true || log.blockNumber == null) continue;
     let blockNumber;
@@ -490,31 +544,43 @@ async function loadTimestamps(ctx, logs) {
     seen.add(blockNumber);
     blocks.push(blockNumber);
   }
-  const timestamps = new Map();
-  const batches = [];
-  for (let index = 0; index < blocks.length; index += ctx.config.timestampBatchSize) {
-    batches.push(blocks.slice(index, index + ctx.config.timestampBatchSize));
+  return blocks;
+}
+
+async function fetchAnchorTimes(ctx, blocks) {
+  if (ctx.signal?.aborted) throw new ScanAbort();
+  const response = await ctx.client.batch(blocks.map((blockNumber) => ({
+    method: 'eth_getBlockByNumber',
+    params: [toHex(blockNumber), false],
+  })));
+  const rows = Array.isArray(response.batch) ? response.batch : [];
+  const out = [];
+  for (const row of rows) {
+    if (row?.result?.number == null || row.result.timestamp == null) continue;
+    const block = fromHex(row.result.number);
+    ctx.highestSeenBlock = Math.max(ctx.highestSeenBlock ?? 0, block);
+    out.push({ block, time: fromHex(row.result.timestamp) });
   }
-  await mapPool(batches, ctx.config.maxConcurrent, async (slice) => {
-    if (ctx.signal?.aborted) throw new ScanAbort();
+  return out;
+}
+
+async function loadExactTimestamps(ctx, blocks) {
+  const timestamps = new Map();
+  for (let index = 0; index < blocks.length; index += ctx.config.timestampBatchSize) {
+    const slice = blocks.slice(index, index + ctx.config.timestampBatchSize);
     try {
-      const response = await ctx.client.batch(slice.map((blockNumber) => ({
-        method: 'eth_getBlockByNumber',
-        params: [toHex(blockNumber), false],
-      })));
-      const rows = Array.isArray(response.batch) ? response.batch : [];
-      for (const row of rows) {
-        if (row?.result?.number == null || row.result.timestamp == null) continue;
-        timestamps.set(fromHex(row.result.number), fromHex(row.result.timestamp));
+      const fetched = await fetchAnchorTimes(ctx, slice);
+      for (const anchor of fetched) {
+        timestamps.set(anchor.block, { timestamp: anchor.time, timestampSource: 'exact' });
       }
     } catch (error) {
       if (isScanAbort(error)) throw error;
       ctx.logger.warn({
         err: error.message,
         blocks: slice.length,
-      }, 'timestamp batch failed; those events keep a null timestamp');
+      }, 'exact timestamp batch failed; those events keep a null timestamp');
     }
-  });
+  }
   return timestamps;
 }
 

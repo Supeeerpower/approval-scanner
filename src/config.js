@@ -19,9 +19,11 @@ export const DEFAULTS = {
   rateLimitCooldownMs: 2_000,
   quotaCooldownMs: null,
   requestTimeoutMs: 20_000,
-  pollIntervalMs: 3_000,
+  pollIntervalMs: 12_000,
   fetchTimestamps: true,
   timestampBatchSize: 20,
+  timestampAnchorSpacing: 2_000,
+  timestampMode: 'interpolate',
   maxBufferedEvents: 2_000,
   proactiveShrinkAt: 8_000,
   growBelow: 500,
@@ -49,6 +51,7 @@ const INT_FIELDS = [
   ['requestTimeoutMs', 'REQUEST_TIMEOUT_MS', 1],
   ['pollIntervalMs', 'POLL_INTERVAL_MS', 0],
   ['timestampBatchSize', 'TIMESTAMP_BATCH_SIZE', 1],
+  ['timestampAnchorSpacing', 'TIMESTAMP_ANCHOR_SPACING', 1],
   ['maxBufferedEvents', 'MAX_BUFFERED_EVENTS', 1],
   ['proactiveShrinkAt', 'PROACTIVE_SHRINK_AT', 1],
   ['growBelow', 'GROW_BELOW', 0],
@@ -115,6 +118,7 @@ export async function loadConfig({ cwd = process.cwd(), env = process.env, cli =
     mongo: mongoSettings(fileMongo, env),
     ndjson: env.NDJSON ?? file.ndjson,
     logFilterMode: env.LOG_FILTER_MODE ?? file.logFilterMode,
+    timestampMode: env.TIMESTAMP_MODE ?? file.timestampMode,
     quotaCooldownMs: env.QUOTA_COOLDOWN_MS != null && env.QUOTA_COOLDOWN_MS !== ''
       ? env.QUOTA_COOLDOWN_MS
       : file.quotaCooldownMs,
@@ -160,6 +164,7 @@ export function normalizeConfig(input, { cwd = process.cwd() } = {}) {
   }
   config.mongo = normalizeMongo(source.mongo);
   config.logFilterMode = normalizeLogFilterMode(source.logFilterMode);
+  config.timestampMode = normalizeTimestampMode(source);
   config.quotaCooldownMs = readOptionalNonNegative(source.quotaCooldownMs, 'quotaCooldownMs');
   if (source.logLevel != null && source.logLevel !== '') {
     config.logLevel = String(source.logLevel).toLowerCase();
@@ -219,6 +224,15 @@ function readOptionalNonNegative(value, name) {
   const parsed = parseInteger(value, name);
   if (parsed < 0) throw new Error(`${name} must be >= 0`);
   return parsed;
+}
+
+function normalizeTimestampMode(source) {
+  let mode = String(source.timestampMode ?? 'interpolate').trim().toLowerCase();
+  if (!['interpolate', 'exact', 'none'].includes(mode)) {
+    throw new Error('TIMESTAMP_MODE must be interpolate, exact, or none');
+  }
+  if (source.fetchTimestamps === false) mode = 'none';
+  return mode;
 }
 
 function normalizeLogFilterMode(value) {

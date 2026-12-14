@@ -68,7 +68,7 @@ test('formats uint256 amounts and builds the approval document', () => {
   assert.equal(doc.blockNumber, 45_000_000);
   assert.deepEqual(
     Object.keys(doc),
-    ['spender', 'owner', 'amount', 'blockNumber', 'timestamp', 'transactionHash', 'logIndex', 'amountDecimal'],
+    ['spender', 'owner', 'amount', 'blockNumber', 'timestamp', 'timestampSource', 'transactionHash', 'logIndex', 'amountDecimal'],
   );
 });
 

@@ -61,6 +61,9 @@ test('shipped config is readable from the repo root', async () => {
   assert.equal(config.mongo.collectionPattern, '{symbol}_{yyyy}_{mm}');
   assert.equal(config.ndjson, false);
   assert.equal(config.fetchTimestamps, true);
+  assert.equal(config.timestampMode, 'interpolate');
+  assert.equal(config.pollIntervalMs, 12000);
+  assert.equal(config.timestampAnchorSpacing, 2000);
   assert.equal(config.startBlock, 149268);
   assert.equal(config.logFilterMode, 'address_list');
   const symbols = config.tokens.map((token) => token.symbol);

@@ -127,7 +127,15 @@ From block 149268 through block 50,000,000 is 49,850,733 blocks. At the default 
 
 At `MAX_RPS=4` on one Infura project, 24,926 calls take a bit under two hours, plus retries. Each call spends quota. Extra project ids raise `GLOBAL_MAX_RPS` (default `MAX_RPS` times the number of URLs). If a window is too large or times out, the chunk is halved and later grows back after quiet responses (two small chunks, then double, never above `CHUNK_SIZE`).
 
-`FETCH_TIMESTAMPS=true` adds `eth_getBlockByNumber` batches (default 20 blocks per call). A dense chunk can add up to 100 of those per 2,000-block window. For a quota-limited history load, `FETCH_TIMESTAMPS=false` keeps the getLogs count down; events then land in `{symbol}_undated`. After the cursor is near the tip, follow mode is one `eth_getLogs` per new window plus a block-number poll every `POLL_INTERVAL_MS`.
+`FETCH_TIMESTAMPS=false` forces `TIMESTAMP_MODE=none`. The default `TIMESTAMP_MODE=interpolate` loads the chunk's first and last block in one `eth_getBlockByNumber` batch (`hydrated: false`) and fills every other event by linear interpolation, rounded to the nearest second. The previous chunk's last anchor is reused, so a steady backfill is about one block header per chunk. If that gap crosses a block-time change, a midpoint is fetched until the anchors are at most `TIMESTAMP_ANCHOR_SPACING` blocks apart (default 2,000) or the midpoint already matches the line. Each document stores `timestampSource` of `exact` (the event block is an anchor) or `interpolated`. `TIMESTAMP_MODE=exact` still reads every block that contains an event. `none` stores a null timestamp. Interpolation always produces a timestamp, so those events stay in the monthly collection. `{symbol}_undated` is only used for `none`, or when the anchor fetch fails after retries.
+
+## Infura credit budget
+
+Free Infura bills about 255 credits for each `eth_getLogs` and 80 for each `eth_blockNumber` or `eth_getBlockByNumber`. A batch is billed per inner call. The free plan is 3,000,000 credits per day and 500 credits per second, one key per account, shared across the whole account, resetting at 00:00 UTC.
+
+A backfill from block 149268 through 50,000,000 is about 24,926 chunks. Interpolated timestamps are about 255 + 80 credits per chunk, roughly 0.8 billion credits for the whole range. Exact timestamps on nearly every block are about 7–12 billion credits for the same range. The startup log prints a per-chunk and per-day estimate for the mode you configured.
+
+Follow mode with `interpolate` and a 12 second poll is about 1–2 million credits per day once the cursor is near the tip: one `eth_getLogs` and one anchor per new chunk, plus `eth_blockNumber` only while caught up. That fits on one free key. While the scanner is more than one chunk behind, it does not poll the head and spends the credits on `eth_getLogs` instead.
 
 ## MongoDB
 
@@ -276,7 +284,7 @@ Shallow reorgs are kept outside the scan window by `CONFIRMATIONS` (default 15).
 | `REQUEST_TIMEOUT_MS` | 20000 | Per-request timeout |
 | `CHUNK_SIZE` | 2000 | `eth_getLogs` block window |
 | `MIN_CHUNK_SIZE` | 10 | Smallest window before the scan stops on a range error |
-| `POLL_INTERVAL_MS` | 3000 | Follow-mode pause when caught up |
+| `POLL_INTERVAL_MS` | 12000 | Follow-mode pause when caught up. While more than one chunk behind, follow mode does not call `eth_blockNumber`. |
 | `MAX_BODY_BYTES` | 33554432 | Largest `eth_getLogs` body kept; larger bodies shrink the window |
 
 A 429 parks that endpoint. With no `Retry-After`, repeated 429s on the same key wait exponentially instead of a fixed 2 seconds. HTTP 402, `Payment Required`, daily credit errors, and JSON-RPC `-32005` quota errors disable that key until `QUOTA_COOLDOWN_MS` (by default the next 00:00 UTC). A 401 or 403 that names an invalid project id disables that key the same way. The chunk is tried again on the next healthy key and does not consume a `MAX_ATTEMPTS` slot. When every key is disabled, the process logs the earliest re-enable time, waits, and resumes from the last committed checkpoint. A bad Mongo configuration or a non-endpoint fatal response still exits non-zero. Provider errors such as "more than 10000 results" or "query timeout" shrink the window by half, then grow it again after quiet chunks. The chunk cursor advances only after the Mongo ack and the checkpoint rename.

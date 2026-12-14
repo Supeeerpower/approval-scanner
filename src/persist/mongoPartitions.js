@@ -38,6 +38,7 @@ export function toApprovalDocument(event, token = {}) {
     amount,
     blockNumber: event.blockNumber,
     timestamp,
+    timestampSource: event.timestampSource ?? (timestamp ? 'exact' : null),
     transactionHash: event.transactionHash,
     logIndex: event.logIndex,
   };
