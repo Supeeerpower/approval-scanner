@@ -17,6 +17,7 @@ export const DEFAULTS = {
   circuitFailureThreshold: 3,
   circuitCooldownMs: 30_000,
   rateLimitCooldownMs: 2_000,
+  quotaCooldownMs: null,
   requestTimeoutMs: 20_000,
   pollIntervalMs: 3_000,
   fetchTimestamps: true,
@@ -114,6 +115,9 @@ export async function loadConfig({ cwd = process.cwd(), env = process.env, cli =
     mongo: mongoSettings(fileMongo, env),
     ndjson: env.NDJSON ?? file.ndjson,
     logFilterMode: env.LOG_FILTER_MODE ?? file.logFilterMode,
+    quotaCooldownMs: env.QUOTA_COOLDOWN_MS != null && env.QUOTA_COOLDOWN_MS !== ''
+      ? env.QUOTA_COOLDOWN_MS
+      : file.quotaCooldownMs,
     dataDir: cli.dataDir ?? env.DATA_DIR ?? file.dataDir ?? DEFAULTS.dataDir,
     logLevel: env.LOG_LEVEL ?? file.logLevel ?? DEFAULTS.logLevel,
   }, { cwd, configPath });
@@ -156,6 +160,7 @@ export function normalizeConfig(input, { cwd = process.cwd() } = {}) {
   }
   config.mongo = normalizeMongo(source.mongo);
   config.logFilterMode = normalizeLogFilterMode(source.logFilterMode);
+  config.quotaCooldownMs = readOptionalNonNegative(source.quotaCooldownMs, 'quotaCooldownMs');
   if (source.logLevel != null && source.logLevel !== '') {
     config.logLevel = String(source.logLevel).toLowerCase();
   }
@@ -207,6 +212,13 @@ function boolsFromEnv(env) {
   if (env.SQLITE != null && env.SQLITE !== '') out.sqlite = env.SQLITE;
   if (env.NDJSON != null && env.NDJSON !== '') out.ndjson = env.NDJSON;
   return out;
+}
+
+function readOptionalNonNegative(value, name) {
+  if (value == null || value === '') return null;
+  const parsed = parseInteger(value, name);
+  if (parsed < 0) throw new Error(`${name} must be >= 0`);
+  return parsed;
 }
 
 function normalizeLogFilterMode(value) {

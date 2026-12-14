@@ -94,6 +94,7 @@ export async function runScan(opts) {
       circuitFailureThreshold: config.circuitFailureThreshold,
       circuitCooldownMs: config.circuitCooldownMs,
       rateLimitCooldownMs: config.rateLimitCooldownMs,
+      quotaCooldownMs: config.quotaCooldownMs,
       now: opts.now,
       sleep: sleepFn,
       random: opts.random,
@@ -302,7 +303,7 @@ async function scanForward(ctx, endBlock) {
       if (isScanAbort(error) || ctx.signal?.aborted) throw new ScanAbort();
       if (isFatalFsError(error)) throw error;
       const classification = error.classification ?? {};
-      if (classification.reason === 'auth' || (classification.retryable !== true && classification.shrink !== true && classification.suggestShrink !== true)) {
+      if (classification.retryable !== true && classification.shrink !== true && classification.suggestShrink !== true) {
         throw error;
       }
       const shrinkNow = classification.shrink === true

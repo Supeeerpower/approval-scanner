@@ -107,11 +107,7 @@ export class RpcClient {
           try {
             parsed = JSON.parse(text);
           } catch {
-            throw new RpcError('invalid_json', {
-              retryable: true,
-              reason: 'upstream',
-              status: response.status,
-            });
+            parsed = null;
           }
         }
 
@@ -123,21 +119,21 @@ export class RpcClient {
             retryAfterMs: retryAfterMs(response.headers.get('retry-after')),
           });
         }
-        if (response.status >= 500) {
-          throw new RpcError(`http_${response.status}`, {
-            retryable: true,
-            reason: 'upstream',
-            status: response.status,
-          });
-        }
         if (!response.ok) {
-          const message = rpcMessage(parsed) || `http_${response.status}`;
+          const message = rpcMessage(parsed) || String(text ?? '').trim().slice(0, 300) || `http_${response.status}`;
           const classification = classifyRpcFailure({
             status: response.status,
             code: parsed?.error?.code,
             message,
           });
           throw new RpcError(message, { ...classification, status: response.status, code: parsed?.error?.code });
+        }
+        if (text && parsed == null) {
+          throw new RpcError('invalid_json', {
+            retryable: true,
+            reason: 'upstream',
+            status: response.status,
+          });
         }
 
         if (Array.isArray(parsed)) {

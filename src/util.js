@@ -11,20 +11,29 @@ export function isScanAbort(error) {
     || error?.classification?.reason === 'aborted';
 }
 
-export function sleep(ms, signal) {
+export function sleep(ms, signal, options = {}) {
   if (ms <= 0) return Promise.resolve();
+  const unref = options?.unref === true;
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new ScanAbort());
       return;
     }
-    const timer = setTimeout(() => {
+    let hold;
+    const finish = (error) => {
+      if (hold) clearInterval(hold);
       signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
+      if (error) reject(error);
+      else resolve();
+    };
+    const timer = setTimeout(() => finish(), ms);
+    if (unref && typeof timer.unref === 'function') {
+      timer.unref();
+      hold = setInterval(() => {}, 2 ** 30);
+    }
     const onAbort = () => {
       clearTimeout(timer);
-      reject(new ScanAbort());
+      finish(new ScanAbort());
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });

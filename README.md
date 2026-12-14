@@ -271,14 +271,15 @@ Shallow reorgs are kept outside the scan window by `CONFIRMATIONS` (default 15).
 | `BACKOFF_CAP_MS` | 30000 | Ceiling, including jitter (0–20%) |
 | `CIRCUIT_FAILURE_THRESHOLD` | 3 | Consecutive failures before an endpoint is cooled down |
 | `CIRCUIT_COOLDOWN_MS` | 30000 | How long a tripped endpoint is skipped |
-| `RATE_LIMIT_COOLDOWN_MS` | 2000 | Pause after HTTP 429 (`Retry-After` can raise it, capped at 120s) |
+| `RATE_LIMIT_COOLDOWN_MS` | 2000 | Base pause for HTTP 429 when the response has no `Retry-After`. The same key then waits 2s, 4s, 8s, and so on. A `Retry-After` header is used as given. |
+| `QUOTA_COOLDOWN_MS` | until next 00:00 UTC | How long a key stays disabled after HTTP 402, an Infura credit or daily-quota error, or a 401/403 project-id rejection. Unset means the next UTC midnight plus up to 5 seconds of jitter. The scan keeps using the other keys. If every key is disabled, the process waits until the earliest re-enable time and continues from the last committed checkpoint. SIGINT and SIGTERM during that wait stop the process without moving the checkpoint. |
 | `REQUEST_TIMEOUT_MS` | 20000 | Per-request timeout |
 | `CHUNK_SIZE` | 2000 | `eth_getLogs` block window |
 | `MIN_CHUNK_SIZE` | 10 | Smallest window before the scan stops on a range error |
 | `POLL_INTERVAL_MS` | 3000 | Follow-mode pause when caught up |
 | `MAX_BODY_BYTES` | 33554432 | Largest `eth_getLogs` body kept; larger bodies shrink the window |
 
-A 429 or a run of 5xx/network errors parks that endpoint and continues on the others. Backoff runs when the same endpoint would be retried immediately. Provider errors such as "more than 10000 results" or "query timeout" shrink the window by half, then grow it again after quiet chunks. The chunk cursor advances only after the Mongo ack and the checkpoint rename.
+A 429 parks that endpoint. With no `Retry-After`, repeated 429s on the same key wait exponentially instead of a fixed 2 seconds. HTTP 402, `Payment Required`, daily credit errors, and JSON-RPC `-32005` quota errors disable that key until `QUOTA_COOLDOWN_MS` (by default the next 00:00 UTC). A 401 or 403 that names an invalid project id disables that key the same way. The chunk is tried again on the next healthy key and does not consume a `MAX_ATTEMPTS` slot. When every key is disabled, the process logs the earliest re-enable time, waits, and resumes from the last committed checkpoint. A bad Mongo configuration or a non-endpoint fatal response still exits non-zero. Provider errors such as "more than 10000 results" or "query timeout" shrink the window by half, then grow it again after quiet chunks. The chunk cursor advances only after the Mongo ack and the checkpoint rename.
 
 Logs are JSON via pino (pretty when stdout is a terminal). Each committed chunk records the endpoint label (host and index, never the project id), block range, event count, and latency. `data/metrics.json` is the current process only: request counts per endpoint, chunks, events, shrinks, and circuit state. It is rewritten on each run.
 
