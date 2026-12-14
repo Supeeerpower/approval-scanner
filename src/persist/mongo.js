@@ -9,6 +9,9 @@ import {
 // MongoDB node. A re-scan upserts on (transactionHash, logIndex), and the
 // block checkpoint moves only after bulkWrite acknowledges.
 
+export const SCANNER_STATE_ID = 'global';
+export const SCANNER_STATE_COLLECTION = 'scanner_state';
+
 const INDEXES = [
   { key: { transactionHash: 1, logIndex: 1 }, name: 'uniq_tx_log', unique: true },
   { key: { owner: 1, blockNumber: 1 }, name: 'owner_block' },
@@ -49,6 +52,38 @@ export class MongoEventSink {
     this.indexed = new Set();
     this.timer = null;
     this.flushing = null;
+  }
+
+  async loadState() {
+    const doc = await this.db.collection(SCANNER_STATE_COLLECTION).findOne({ _id: SCANNER_STATE_ID });
+    if (!doc || !Number.isInteger(doc.lastCompletedBlock) || doc.lastCompletedBlock < 0) return null;
+    return {
+      lastCompletedBlock: doc.lastCompletedBlock,
+      chunkSize: Number.isInteger(doc.chunkSize) && doc.chunkSize > 0 ? doc.chunkSize : null,
+    };
+  }
+
+  async saveState({ chainId, lastCompletedBlock, chunkSize }) {
+    await this.db.collection(SCANNER_STATE_COLLECTION).updateOne(
+      { _id: SCANNER_STATE_ID },
+      {
+        $set: {
+          chainId,
+          lastCompletedBlock,
+          chunkSize,
+          updatedAt: new Date(),
+        },
+      },
+      { upsert: true },
+    );
+  }
+
+  async clearState() {
+    await this.db.collection(SCANNER_STATE_COLLECTION).deleteOne({ _id: SCANNER_STATE_ID });
+  }
+
+  async maxObservedBlock(tokens) {
+    return maxBlockInCollections(this.db, tokens.map((token) => token.symbol));
   }
 
   async open() {
@@ -174,4 +209,21 @@ export class MongoEventSink {
     await this.db.collection(name).createIndexes(INDEXES);
     this.indexed.add(name);
   }
+}
+
+export async function maxBlockInCollections(db, symbols) {
+  const listed = await db.listCollections({}, { nameOnly: true }).toArray();
+  let max = null;
+  for (const entry of listed) {
+    const name = entry?.name;
+    if (!name || name === SCANNER_STATE_COLLECTION) continue;
+    if (!symbols.some((symbol) => name === symbol || name.startsWith(`${symbol}_`))) continue;
+    const doc = await db.collection(name).findOne(
+      {},
+      { sort: { blockNumber: -1 }, projection: { blockNumber: 1 } },
+    );
+    if (!doc || !Number.isInteger(doc.blockNumber)) continue;
+    if (max == null || doc.blockNumber > max) max = doc.blockNumber;
+  }
+  return max;
 }

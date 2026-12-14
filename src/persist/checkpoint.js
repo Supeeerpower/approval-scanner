@@ -8,7 +8,8 @@ export function emptyCheckpoint(chainId) {
     chainId,
     updatedAt: null,
     ndjsonBytes: 0,
-    tokens: {},
+    lastCompletedBlock: null,
+    chunkSize: null,
   };
 }
 
@@ -21,15 +22,21 @@ export function coerceCheckpoint(raw, chainId) {
   if (!Number.isInteger(ndjsonBytes) || ndjsonBytes < 0) {
     throw new Error('checkpoint ndjsonBytes must be a non-negative integer');
   }
-  if (raw.tokens != null && (typeof raw.tokens !== 'object' || Array.isArray(raw.tokens))) {
-    throw new Error('checkpoint tokens must be an object');
+  const lastCompletedBlock = raw.lastCompletedBlock ?? null;
+  if (lastCompletedBlock != null && (!Number.isInteger(lastCompletedBlock) || lastCompletedBlock < 0)) {
+    throw new Error('checkpoint lastCompletedBlock must be a non-negative integer');
+  }
+  const chunkSize = raw.chunkSize ?? null;
+  if (chunkSize != null && (!Number.isInteger(chunkSize) || chunkSize < 1)) {
+    throw new Error('checkpoint chunkSize must be a positive integer');
   }
   return {
     version: 1,
     chainId: raw.chainId ?? chainId,
     updatedAt: raw.updatedAt ?? null,
     ndjsonBytes,
-    tokens: raw.tokens ?? {},
+    lastCompletedBlock,
+    chunkSize,
   };
 }
 

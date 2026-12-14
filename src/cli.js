@@ -17,12 +17,12 @@ Usage:
   npm test
 
 Options:
-  --from <block>         Inclusive start block when the checkpoint has no cursor
+  --from <block>         Start block when Mongo has no cursor and no events
   --to <block|latest>    Inclusive end block for scan (default: confirmed head)
   --config <path>        Token and tuning file (default: config.json)
   --chunk-size <n>       Override the eth_getLogs block window
   --confirmations <n>    Blocks to stay behind the chain tip
-  --reset                Delete the data directory, then scan from --from
+  --reset                Delete local data and restart the Mongo cursor at the start block
   --pretty               Human-readable logs
   --json                 JSON logs
   --help                 Show this help
@@ -31,9 +31,10 @@ Environment (see .env.example):
   INFURA_BSC_URLS, INFURA_PROJECT_IDS, MONGODB_URI, START_BLOCK, END_BLOCK,
   CONFIRMATIONS, CHUNK_SIZE, MAX_RPS, MAX_CONCURRENT, NDJSON, SQLITE, DATA_DIR
 
-MongoDB is the primary store. Each token is written to monthly collections
-such as USDT_2026_12. Set MONGODB_PARTITION=none for one collection per token
-(USDT, USDC, WBNB, BTCB, DAI). NDJSON is optional (NDJSON=true).
+MongoDB is the primary store. npm start resumes from scanner_state, or from
+the highest stored blockNumber, or from START_BLOCK (default 149268). One
+eth_getLogs call per chunk covers every configured token. Monthly collections
+look like USDT_2026_12. Set MONGODB_PARTITION=none for USDT, USDC, WBNB, BTCB, DAI.
 `;
 
 export function parseArgs(argv) {
@@ -94,14 +95,12 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     }
     const { config, warnings } = await loadConfig({ cwd: process.cwd(), env, cli });
     for (const warning of warnings) logger.warn(warning);
-    const fromBlock = parseBlock(cli.from ?? env.START_BLOCK, '--from');
+    const explicitStart = cli.from ?? (env.START_BLOCK != null && env.START_BLOCK !== '' ? env.START_BLOCK : null);
+    const fromBlock = explicitStart == null ? null : parseBlock(explicitStart, '--from');
     const toBlock = parseBlock(cli.to ?? env.END_BLOCK, '--to');
     if (cli.reset) {
-      if (fromBlock == null) {
-        throw new Error('--reset requires --from or START_BLOCK so the next scan has a start block');
-      }
       await resetScanData(config.dataDir, process.cwd());
-      logger.warn({ dataDir: config.dataDir }, 'deleted local scan data');
+      logger.warn({ dataDir: config.dataDir, startBlock: fromBlock ?? config.startBlock }, 'deleted local scan data; the Mongo cursor restarts at the start block');
     }
     const controller = new AbortController();
     const unbind = bindShutdown(controller, logger);
@@ -113,6 +112,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         signal: controller.signal,
         fromBlock,
         toBlock,
+        resetCursor: Boolean(cli.reset),
         progress: Boolean(process.stderr.isTTY),
       });
       logger.info({

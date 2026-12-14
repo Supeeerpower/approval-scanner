@@ -50,12 +50,13 @@ export class RpcClient {
 
   async getLogs({ address, fromBlock, toBlock, topics }) {
     const started = Date.now();
-    const response = await this.call('eth_getLogs', [{
-      address,
+    const filter = {
       fromBlock: toHex(fromBlock),
       toBlock: toHex(toBlock),
       topics,
-    }]);
+    };
+    if (address != null) filter.address = address;
+    const response = await this.call('eth_getLogs', [filter]);
     return {
       result: response.result,
       latencyMs: Date.now() - started,

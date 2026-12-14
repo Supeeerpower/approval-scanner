@@ -81,21 +81,53 @@ TOKENS_JSON='[{"symbol":"USDT","address":"0x55d398326f99059fF775485246999027B319
 ## Commands
 
 ```bash
-# Live tail: backfill from START_BLOCK (or the checkpoint), then poll the tip.
+# Live tail. With an empty database this starts at block 149268 (or START_BLOCK),
+# scans to the confirmed head, then keeps following.
 npm start
 npm run follow
 
-# One historical pass. --from is inclusive. Omit --to to stop at the confirmed head.
+# One historical pass. --from overrides the default start when nothing is tracked.
+# The Mongo cursor still wins when scanner_state or stored events already exist.
 npm run scan -- --from 45000000 --to 45020000
-npm run scan -- --from 45000000 --to latest
+npm run scan -- --to latest
 
-# Delete data/ and scan again from a new start block.
-npm run scan -- --reset --from 45000000 --to 45020000
+# Delete local files and restart the Mongo cursor at the start block.
+# Approval collections are left in place; upserts cover the overlap.
+npm run scan -- --reset --from 149268
 ```
 
-`--from` / `START_BLOCK` is the first block when that token has no checkpoint cursor. `--to` / `END_BLOCK` is the last block of a historical scan. `latest` or an empty end block means the confirmed head (`tip - confirmations`).
+`npm start` does not need `--from`. The resume order is:
 
-Pick the numbers from a BSC explorer. The first follow run needs a start block; later runs continue from `data/checkpoint.json`.
+1. `scanner_state` in MongoDB (`lastCompletedBlock`). The next chunk starts at that block + 1.
+2. Otherwise the highest `blockNumber` stored in any partition of the configured tokens. One indexed `findOne` per collection, not a scan of the events.
+3. Otherwise `START_BLOCK`, which defaults to **149268**.
+
+`--to` / `END_BLOCK` is the last block of a historical scan. `latest` or an empty end block means the confirmed head (`tip - confirmations`). Follow mode ignores an end block and stays on the confirmed head.
+
+## How a chunk is scanned
+
+One scanner walks a single block cursor for every configured token. There is no per-token loop. Each chunk is exactly one `eth_getLogs` call, then each log is routed by `log.address` (case-insensitive) into that token's collection.
+
+Default mode `LOG_FILTER_MODE=address_list` sends every enabled token in the address list:
+
+```json
+{
+  "address": ["0x55d3...USDT", "0x8AC7...USDC", "0xbb4C...WBNB", "0x7130...BTCB", "0x1aF3...DAI"],
+  "topics": ["0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925"],
+  "fromBlock": "0x...",
+  "toBlock": "0x..."
+}
+```
+
+`LOG_FILTER_MODE=topic_only` omits `address` and asks for every Approval on BSC in that window. Logs whose address is not one of the configured tokens are dropped locally. That response includes every other token's approvals, so it is much larger, the adaptive chunker shrinks more often, and the backfill usually spends more Infura credits than `address_list`. Leave the default in place.
+
+The cursor is one global document in `scanner_state` (`_id: "global"`): `lastCompletedBlock` and `chunkSize`. It advances only after every bulk write for that chunk is acknowledged. There is no per-token checkpoint.
+
+From block 149268 through block 50,000,000 is 49,850,733 blocks. At the default 2,000-block window, `address_list` is **24,926** `eth_getLogs` calls for all five tokens together. A per-token loop would be about five times that, **124,630** calls. `topic_only` is still one call per chunk, but each call returns far more logs, so too-large errors shrink the window and the call count climbs well above 24,926. That is why `topic_only` usually costs more.
+
+At `MAX_RPS=4` on one Infura project, 24,926 calls take a bit under two hours, plus retries. Each call spends quota. Extra project ids raise `GLOBAL_MAX_RPS` (default `MAX_RPS` times the number of URLs). If a window is too large or times out, the chunk is halved and later grows back after quiet responses (two small chunks, then double, never above `CHUNK_SIZE`).
+
+`FETCH_TIMESTAMPS=true` adds `eth_getBlockByNumber` batches (default 20 blocks per call). A dense chunk can add up to 100 of those per 2,000-block window. For a quota-limited history load, `FETCH_TIMESTAMPS=false` keeps the getLogs count down; events then land in `{symbol}_undated`. After the cursor is near the tip, follow mode is one `eth_getLogs` per new window plus a block-number poll every `POLL_INTERVAL_MS`.
 
 ## MongoDB
 
@@ -201,19 +233,27 @@ sh.shardCollection("bsc_approvals.USDT_2026_12", { blockNumber: 1 })
 
 ## Checkpoint and resume
 
-`data/checkpoint.json` stores the last fully stored block per token, the adapted chunk size, and the NDJSON byte length when that sink is on. The file is written to a temp path, fsynced, and renamed.
+MongoDB collection `scanner_state` (document `_id: "global"`) is the cursor: `lastCompletedBlock`, `chunkSize`, `chainId`, and `updatedAt`. `data/checkpoint.json` mirrors that cursor for the optional NDJSON byte length. The file is written to a temp path, fsynced, and renamed. The scan reads the Mongo document first.
+
+`npm start` resolves the cursor in this order:
+
+1. `scanner_state.lastCompletedBlock` when that field is present.
+2. The maximum `blockNumber` across each configured token's partition collections (`USDT_2026_12`, `USDT_undated`, and the same pattern for the other tokens). Each collection contributes one indexed read of its newest block, not a full collection scan.
+3. `START_BLOCK` when both of the above are empty. The default is 149268.
+
+The next request starts at that block + 1. A cursor that is already at or past the confirmed head waits there. If the confirmed head falls behind the cursor, the scanner logs that and leaves the cursor in place.
 
 Order for each chunk:
 
-1. `eth_getLogs` for the token and block window.
+1. One `eth_getLogs` for every token address and the Approval topic.
 2. Optional timestamp batches.
-3. Mongo `bulkWrite` until the chunk is acknowledged.
+3. Mongo `bulkWrite` until every batch in the chunk is acknowledged.
 4. Optional NDJSON append and fsync.
-5. Atomic checkpoint update.
+5. `scanner_state` update, then the local checkpoint file. A failed NDJSON commit throws before this step, so the cursor stays put.
 
-A crash before step 5 leaves the cursor on the previous block. The next run repeats the chunk. Mongo upserts ignore rows already stored. If NDJSON was appended and the checkpoint was not, the next start truncates the file back to `ndjsonBytes`.
+A crash before the `scanner_state` update leaves the old cursor. The next run repeats the chunk. Mongo upserts ignore rows already stored. If the state document is missing but approval documents exist, resume uses the highest stored `blockNumber`. If NDJSON was appended and the local checkpoint was not, the next start truncates the file back to `ndjsonBytes`.
 
-Run the same command to resume. `--from` does not skip ahead of a checkpoint. To change the start block, use `--reset --from <block>`, which deletes the data directory (checkpoint, optional NDJSON, SQLite, metrics). Mongo collections are left as they are; the unique index covers the overlap.
+Run the same command to resume. `START_BLOCK` and `--from` apply only when Mongo has no cursor and no approval documents. `--reset` deletes the local data directory and the `scanner_state` document, then starts at `START_BLOCK` again. Approval collections stay; the unique index covers the replay.
 
 SIGINT and SIGTERM cancel the in-flight HTTP call. The checkpoint moves only after that chunk's Mongo batches are acknowledged. A stop during `eth_getLogs` or the timestamp batches leaves the cursor on the previous block, and the next run fetches the chunk again. A second signal stops the process immediately; the next start truncates a torn NDJSON tail and upserts any Mongo batch that was already acknowledged.
 

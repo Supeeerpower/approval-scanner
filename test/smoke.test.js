@@ -40,7 +40,9 @@ function chainHandler(logsFor) {
       assert.equal(filter.topics[0], APPROVAL_TOPIC);
       const from = fromHex(filter.fromBlock);
       const to = fromHex(filter.toBlock);
-      return { result: logsFor({ from, to, address: filter.address }) };
+      const addresses = Array.isArray(filter.address) ? filter.address : [filter.address];
+      assert.ok(Array.isArray(filter.address));
+      return { result: logsFor({ from, to, address: addresses[0], addresses }) };
     }
     return { error: { code: -32601, message: `unknown ${body.method}` } };
   };
@@ -73,8 +75,8 @@ test('historical scan writes mongo and resumes after the checkpoint', async (t) 
   const dir = await tempDir();
   t.after(() => removeDir(dir));
   const ranges = [];
-  const handler = chainHandler(({ from, to, address }) => {
-    ranges.push({ from, to, address });
+  const handler = chainHandler(({ from, to, address, addresses }) => {
+    ranges.push({ from, to, address, addresses });
     return [makeApprovalLog({
       token: address,
       blockNumber: from,
@@ -87,16 +89,15 @@ test('historical scan writes mongo and resumes after the checkpoint', async (t) 
   const config = testConfig(dir);
   await scan(t, { config, handler, mongo, overrides: { stopAfterChunks: 1, toBlock: 149 } });
   const checkpoint = await loadCheckpoint(join(dir, 'checkpoint.json'), 56);
-  assert.equal(checkpoint.tokens[config.tokens[0].address.toLowerCase()].lastCompletedBlock, 124);
+  assert.equal(checkpoint.lastCompletedBlock, 124);
+  assert.equal(mongo.state.lastCompletedBlock, 124);
   assert.equal(mongo.events.length, 1);
-  assert.equal(mongo.events[0].event.owner.toLowerCase(), '0x1111111111111111111111111111111111111111');
-  assert.equal(mongo.flushes.length, 1);
+  assert.equal(ranges[0].addresses.length, 1);
 
   ranges.length = 0;
-  const second = recordingMongo();
-  await scan(t, { config, handler, mongo: second, overrides: { toBlock: 149 } });
+  await scan(t, { config, handler, mongo, overrides: { toBlock: 149 } });
   assert.equal(ranges[0].from, 125);
-  assert.equal(second.events.length, 1);
+  assert.equal(mongo.events.length, 2);
 });
 
 test('the block checkpoint waits until Mongo acknowledges the batch', async (t) => {
@@ -109,6 +110,7 @@ test('the block checkpoint waits until Mongo acknowledges the batch', async (t) 
   });
   const db = {
     writes: [],
+    states: [],
     collection(name) {
       return {
         async createIndexes() {},
@@ -118,7 +120,17 @@ test('the block checkpoint waits until Mongo acknowledges the batch', async (t) 
           db.writes.push({ name, count: ops.length });
           return { ok: 1 };
         },
+        async findOne() {
+          return null;
+        },
+        async updateOne(_filter, update) {
+          db.states.push(update);
+        },
+        async deleteOne() {},
       };
+    },
+    listCollections() {
+      return { toArray: async () => [] };
     },
   };
   const mongo = new MongoEventSink({
@@ -141,7 +153,8 @@ test('the block checkpoint waits until Mongo acknowledges the batch', async (t) 
     overrides: { toBlock: 109, fromBlock: 100 },
   });
   const checkpoint = await loadCheckpoint(join(dir, 'checkpoint.json'), 56);
-  assert.equal(checkpoint.tokens[config.tokens[0].address.toLowerCase()].lastCompletedBlock, 109);
+  assert.equal(checkpoint.lastCompletedBlock, 109);
+  assert.equal(db.states.at(-1).$set.lastCompletedBlock, 109);
   assert.equal(db.writes[0].name, 'USDT_2026_12');
   assert.ok(db.writes[0].count >= 1);
 });
@@ -155,6 +168,14 @@ test('a mongo failure leaves the checkpoint where it was', async (t) => {
     async writeEvent() {},
     async flush() {
       throw new Error('bulk write failed');
+    },
+    async loadState() {
+      return null;
+    },
+    async saveState() {},
+    async clearState() {},
+    async maxObservedBlock() {
+      return null;
     },
     async close() {},
   };
@@ -256,7 +277,7 @@ test('oversized log queries shrink the chunk and then commit', async (t) => {
   assert.ok(spans.some((span) => span <= 15));
   assert.ok(mongo.events.length > 0);
   const checkpoint = await loadCheckpoint(join(dir, 'checkpoint.json'), 56);
-  assert.equal(checkpoint.tokens[config.tokens[0].address.toLowerCase()].lastCompletedBlock, 139);
+  assert.equal(checkpoint.lastCompletedBlock, 139);
 });
 
 test('abort during getLogs does not write a checkpoint', async (t) => {
@@ -307,6 +328,65 @@ test('follow mode catches up to the confirmed head and stops polling', async (t)
     stopAfterPolls: 2,
   });
   const checkpoint = await loadCheckpoint(join(dir, 'checkpoint.json'), 56);
-  assert.equal(checkpoint.tokens[config.tokens[0].address.toLowerCase()].lastCompletedBlock, 105);
+  assert.equal(checkpoint.lastCompletedBlock, 105);
+  assert.equal(checkpoint.tokens, undefined);
   assert.equal(blockCalls.length, 2);
+});
+
+test('one getLogs routes each token and drops other addresses in topic_only mode', async (t) => {
+  const dir = await tempDir();
+  t.after(() => removeDir(dir));
+  const usdt = '0x55d398326f99059fF775485246999027B3197955';
+  const usdc = '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d';
+  const stranger = '0x00000000000000000000000000000000000000ab';
+  const config = testConfig(dir, {
+    logFilterMode: 'topic_only',
+    chunkSize: 10,
+    tokens: [
+      { symbol: 'USDT', name: 'BSC-USD', address: usdt, decimals: 18 },
+      { symbol: 'USDC', name: 'Binance-Peg USDC', address: usdc, decimals: 18 },
+    ],
+  });
+  let logCalls = 0;
+  const handler = async ({ body }) => {
+    if (body.method === 'eth_chainId') return { result: '0x38' };
+    if (body.method === 'eth_blockNumber') return { result: toHex(1_000) };
+    if (body.method === 'eth_getLogs') {
+      logCalls += 1;
+      const filter = body.params[0];
+      assert.equal(filter.topics[0], APPROVAL_TOPIC);
+      assert.equal(filter.address, undefined);
+      const from = fromHex(filter.fromBlock);
+      return {
+        result: [
+          makeApprovalLog({ token: usdt.toLowerCase(), blockNumber: from, logIndex: 0, transactionHash: `0x${'a'.repeat(64)}` }),
+          makeApprovalLog({ token: stranger, blockNumber: from, logIndex: 1, transactionHash: `0x${'b'.repeat(64)}` }),
+          makeApprovalLog({ token: usdc, blockNumber: from, logIndex: 2, transactionHash: `0x${'c'.repeat(64)}` }),
+        ],
+      };
+    }
+    throw new Error(body.method);
+  };
+  const mongo = recordingMongo();
+  const clock = fastClock();
+  const { fetchImpl } = createMockFetch(handler);
+  await runScan({
+    mode: 'scan',
+    config,
+    logger: captureLogger().logger,
+    fetchImpl,
+    mongoSink: mongo,
+    fromBlock: 100,
+    toBlock: 109,
+    now: clock.now,
+    sleep: clock.sleep,
+    random: clock.random,
+    progress: false,
+  });
+  assert.equal(logCalls, 1);
+  assert.deepEqual(mongo.events.map((entry) => entry.symbol), ['USDT', 'USDC']);
+  const checkpoint = await loadCheckpoint(join(dir, 'checkpoint.json'), 56);
+  assert.equal(checkpoint.lastCompletedBlock, 109);
+  assert.equal(checkpoint.tokens, undefined);
+  assert.equal(mongo.state.lastCompletedBlock, 109);
 });

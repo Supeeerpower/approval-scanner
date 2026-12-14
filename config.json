@@ -21,6 +21,8 @@
   "sqlite": false,
   "ndjson": false,
   "dataDir": "data",
+  "startBlock": 149268,
+  "logFilterMode": "address_list",
   "tokens": [
     {
       "symbol": "USDT",

@@ -18,6 +18,7 @@ import {
   shrinkChunkSize,
 } from './chunkPlanner.js';
 import { APPROVAL_TOPIC, decodeApprovalLog } from './decoder.js';
+import { resumeCursor } from './resume.js';
 
 export async function runScan(opts) {
   const config = opts.config;
@@ -35,7 +36,6 @@ export async function runScan(opts) {
     throw new Error(`Checkpoint chain id is ${checkpoint.chainId}; configuration expects chain id ${config.chainId}`);
   }
   checkpoint.chainId = config.chainId;
-  ensureStartBlock(checkpoint, config, opts.fromBlock);
   if (!opts.mongoSink && !config.mongo?.uri) {
     throw new Error('MONGODB_URI is required. See .env.example.');
   }
@@ -76,6 +76,12 @@ export async function runScan(opts) {
       }
     }
     await mongo.open();
+    const resume = await selectResume(mongo, config, opts);
+    logger.info({
+      resumeFrom: resume.cursor + 1,
+      source: resume.source,
+      startBlock: resume.startBlock,
+    }, 'resume point selected');
 
     rotator = new EndpointRotator({
       urls: config.endpoints,
@@ -117,6 +123,7 @@ export async function runScan(opts) {
       confirmations: config.confirmations,
       sqlite: config.sqlite,
       fetchTimestamps: config.fetchTimestamps,
+      logFilterMode: config.logFilterMode,
       mongoDatabase: config.mongo?.database ?? null,
       mongoPartition: config.mongo?.partition ?? null,
       mongoBatchSize: config.mongo?.batchSize ?? null,
@@ -137,6 +144,14 @@ export async function runScan(opts) {
       rotator,
       opts,
       chunksThisRun: 0,
+      cursor: resume.cursor,
+      chunkSize: clampChunk(
+        resume.chunkSize ?? config.chunkSize,
+        config.minChunkSize,
+        config.chunkSize,
+      ),
+      smallStreak: 0,
+      tokensByAddress: new Map(config.tokens.map((token) => [token.address.toLowerCase(), token])),
     };
 
     if (opts.mode === 'follow') {
@@ -172,7 +187,7 @@ export async function runScan(opts) {
 async function scanOnce(ctx) {
   const endBlock = await resolveEndBlock(ctx);
   ctx.logger.info({ endBlock }, 'historical range selected');
-  return scanAllTokens(ctx, endBlock);
+  return scanForward(ctx, endBlock);
 }
 
 async function follow(ctx) {
@@ -182,7 +197,7 @@ async function follow(ctx) {
     const tip = fromHex(await ctx.client.getBlockNumber());
     const safeHead = confirmedHead(tip, ctx.config.confirmations);
     ctx.logger.info({ tip, safeHead, poll: polls + 1 }, 'polled head');
-    const stopped = await scanAllTokens(ctx, safeHead);
+    const stopped = await scanForward(ctx, safeHead);
     polls += 1;
     if (stopped) return true;
     if (ctx.opts.stopAfterPolls != null && polls >= ctx.opts.stopAfterPolls) return false;
@@ -208,74 +223,39 @@ async function resolveEndBlock(ctx) {
   return ctx.opts.toBlock;
 }
 
-async function scanAllTokens(ctx, endBlock) {
-  for (const token of ctx.config.tokens) {
-    if (ctx.signal?.aborted) throw new ScanAbort();
-    const stopped = await scanToken(ctx, token, endBlock);
-    if (stopped) return true;
-  }
-  return false;
-}
-
-async function scanToken(ctx, token, endBlock) {
-  const key = token.address.toLowerCase();
-  const state = ctx.checkpoint.tokens[key];
-  let cursor;
-  if (state?.lastCompletedBlock == null) {
-    cursor = ctx.opts.fromBlock - 1;
-  } else {
-    cursor = state.lastCompletedBlock;
-    if (ctx.opts.fromBlock != null && ctx.opts.fromBlock - 1 !== cursor) {
-      ctx.logger.info({
-        token: token.symbol,
-        resumeFrom: cursor + 1,
-        requestedFrom: ctx.opts.fromBlock,
-      }, 'resuming from checkpoint');
-    }
-  }
-
-  if (cursor >= endBlock) {
-    if (state?.lastCompletedBlock != null && state.lastCompletedBlock > endBlock) {
+async function scanForward(ctx, endBlock) {
+  if (ctx.cursor >= endBlock) {
+    if (ctx.cursor > endBlock) {
       ctx.logger.warn({
-        token: token.symbol,
-        lastCompletedBlock: state.lastCompletedBlock,
+        lastCompletedBlock: ctx.cursor,
         endBlock,
       }, 'confirmed head is behind the checkpoint; leaving saved progress in place');
     } else {
-      ctx.logger.info({
-        token: token.symbol,
-        lastCompletedBlock: cursor < 0 ? null : cursor,
-        endBlock,
-      }, 'token range is already covered');
+      ctx.logger.info({ lastCompletedBlock: ctx.cursor, endBlock }, 'range is already covered');
     }
     return false;
   }
 
-  let chunkSize = clampChunk(
-    state?.chunkSize ?? ctx.config.chunkSize,
-    ctx.config.minChunkSize,
-    ctx.config.chunkSize,
-  );
-  let smallStreak = 0;
+  let { chunkSize } = ctx;
+  let { smallStreak } = ctx;
   let chunkRetries = 0;
   const maxChunkRetries = ctx.opts.maxChunkRetries ?? Number.POSITIVE_INFINITY;
-
   ctx.logger.info({
-    token: token.symbol,
-    address: token.address,
-    fromBlock: cursor + 1,
+    fromBlock: ctx.cursor + 1,
     endBlock,
     chunkSize,
-  }, 'scanning token');
+    tokens: ctx.config.tokens.map((token) => token.symbol),
+  }, 'scanning block range');
 
-  while (cursor < endBlock) {
+  while (ctx.cursor < endBlock) {
     if (ctx.signal?.aborted) throw new ScanAbort();
-    const range = nextChunk(cursor, endBlock, chunkSize);
+    const range = nextChunk(ctx.cursor, endBlock, chunkSize);
     let committed = false;
     try {
-      const persisted = await fetchAndPersist(ctx, token, range);
+      const persisted = await fetchAndPersist(ctx, range);
       const previousBytes = ctx.checkpoint.ndjsonBytes;
-      cursor = range.toBlock;
+      const previousCursor = ctx.cursor;
+      ctx.cursor = range.toBlock;
       const adapted = noteChunkResult(
         { chunkSize, smallStreak },
         persisted.logCount,
@@ -288,17 +268,22 @@ async function scanToken(ctx, token, endBlock) {
       );
       chunkSize = adapted.chunkSize;
       smallStreak = adapted.smallStreak;
-      ctx.checkpoint.tokens[key] = {
-        symbol: token.symbol,
-        name: token.name,
-        lastCompletedBlock: cursor,
-        chunkSize,
-      };
+      ctx.chunkSize = chunkSize;
+      ctx.smallStreak = smallStreak;
+      ctx.checkpoint.lastCompletedBlock = ctx.cursor;
+      ctx.checkpoint.chunkSize = chunkSize;
       ctx.checkpoint.ndjsonBytes = persisted.ndjsonBytes;
       ctx.checkpoint.updatedAt = new Date().toISOString();
       try {
+        await ctx.mongo.saveState({
+          chainId: ctx.config.chainId,
+          lastCompletedBlock: ctx.cursor,
+          chunkSize,
+        });
         await saveCheckpoint(ctx.checkpointPath, ctx.checkpoint);
       } catch (error) {
+        ctx.cursor = previousCursor;
+        ctx.checkpoint.lastCompletedBlock = previousCursor < 0 ? null : previousCursor;
         ctx.checkpoint.ndjsonBytes = previousBytes;
         if (typeof ctx.journal?.rewindTo === 'function') await ctx.journal.rewindTo(previousBytes);
         throw error;
@@ -326,11 +311,10 @@ async function scanToken(ctx, token, endBlock) {
         const nextSize = shrinkChunkSize(chunkSize, ctx.config.minChunkSize);
         if (nextSize === chunkSize) {
           if (classification.shrink === true) {
-            throw new Error(`Block range ${range.fromBlock}-${range.toBlock} for ${token.symbol} is still too large at min chunk size ${chunkSize}`);
+            throw new Error(`Block range ${range.fromBlock}-${range.toBlock} is still too large at min chunk size ${chunkSize}`);
           }
         } else {
           ctx.logger.warn({
-            token: token.symbol,
             fromBlock: range.fromBlock,
             toBlock: range.toBlock,
             chunkSize,
@@ -338,7 +322,9 @@ async function scanToken(ctx, token, endBlock) {
             reason: classification.reason,
           }, 'shrinking chunk');
           chunkSize = nextSize;
+          ctx.chunkSize = chunkSize;
           smallStreak = 0;
+          ctx.smallStreak = 0;
           chunkRetries = 0;
           ctx.metrics.shrinks += 1;
           continue;
@@ -354,7 +340,6 @@ async function scanToken(ctx, token, endBlock) {
         ctx.opts.random ?? Math.random,
       );
       ctx.logger.warn({
-        token: token.symbol,
         fromBlock: range.fromBlock,
         toBlock: range.toBlock,
         delayMs: delay,
@@ -368,11 +353,49 @@ async function scanToken(ctx, token, endBlock) {
   return false;
 }
 
-async function fetchAndPersist(ctx, token, range) {
+async function selectResume(mongo, config, opts) {
+  const startBlock = opts.fromBlock ?? config.startBlock;
+  if (opts.resetCursor) {
+    await mongo.clearState();
+    return {
+      cursor: resumeCursor({ startBlock }),
+      chunkSize: null,
+      source: 'startBlock',
+      startBlock,
+    };
+  }
+  const remote = await mongo.loadState();
+  if (remote?.lastCompletedBlock != null) {
+    return {
+      cursor: resumeCursor({ checkpointBlock: remote.lastCompletedBlock, startBlock }),
+      chunkSize: remote.chunkSize,
+      source: 'scanner_state',
+      startBlock,
+    };
+  }
+  const observed = await mongo.maxObservedBlock(config.tokens);
+  if (observed != null) {
+    return {
+      cursor: resumeCursor({ maxObservedBlock: observed, startBlock }),
+      chunkSize: null,
+      source: 'maxBlockNumber',
+      startBlock,
+    };
+  }
+  return {
+    cursor: resumeCursor({ startBlock }),
+    chunkSize: null,
+    source: 'startBlock',
+    startBlock,
+  };
+}
+
+async function fetchAndPersist(ctx, range) {
+  const addresses = ctx.config.tokens.map((token) => token.address);
   let response;
   try {
     response = await ctx.client.getLogs({
-      address: token.address,
+      address: ctx.config.logFilterMode === 'topic_only' ? null : addresses,
       fromBlock: range.fromBlock,
       toBlock: range.toBlock,
       topics: [APPROVAL_TOPIC],
@@ -394,23 +417,26 @@ async function fetchAndPersist(ctx, token, range) {
     timestamps = await loadTimestamps(ctx, logs);
   } else if (ctx.config.fetchTimestamps && logs.length > ctx.config.maxBufferedEvents) {
     ctx.logger.warn({
-      token: token.symbol,
       events: logs.length,
       maxBufferedEvents: ctx.config.maxBufferedEvents,
     }, 'skipping timestamps for this chunk so the decoded events are not held in memory');
   }
 
-  const meta = {
-    chainId: ctx.config.chainId,
-    address: token.address,
-    symbol: token.symbol,
-    name: token.name,
-  };
   if (ctx.journal) await ctx.journal.beginChunk();
   let eventCount = 0;
   try {
     for (const log of logs) {
-      const decoded = decodeApprovalLog(log, meta);
+      const token = ctx.tokensByAddress.get(String(log.address ?? '').toLowerCase());
+      if (!token) {
+        ctx.metrics.skipped += 1;
+        continue;
+      }
+      const decoded = decodeApprovalLog(log, {
+        chainId: ctx.config.chainId,
+        address: token.address,
+        symbol: token.symbol,
+        name: token.name,
+      });
       if (!decoded) {
         ctx.metrics.skipped += 1;
         continue;
@@ -426,15 +452,16 @@ async function fetchAndPersist(ctx, token, range) {
     ctx.metrics.chunks += 1;
     ctx.logger.info({
       endpoint: response.endpointLabel,
-      token: token.symbol,
       fromBlock: range.fromBlock,
       toBlock: range.toBlock,
       events: eventCount,
       totalEvents: ctx.metrics.events,
+      tokens: addresses.length,
+      logFilterMode: ctx.config.logFilterMode,
       latencyMs: response.latencyMs,
     }, 'chunk committed');
     if (ctx.progress) {
-      process.stderr.write(`\r${token.symbol} ${range.fromBlock}-${range.toBlock} events=${eventCount} total=${ctx.metrics.events} via ${response.endpointLabel}   `);
+      process.stderr.write(`\r${range.fromBlock}-${range.toBlock} events=${eventCount} total=${ctx.metrics.events} via ${response.endpointLabel}   `);
     }
     return {
       ndjsonBytes,
@@ -488,15 +515,6 @@ async function loadTimestamps(ctx, logs) {
     }
   });
   return timestamps;
-}
-
-function ensureStartBlock(checkpoint, config, fromBlock) {
-  for (const token of config.tokens) {
-    const saved = checkpoint.tokens[token.address.toLowerCase()];
-    if (saved?.lastCompletedBlock == null && fromBlock == null) {
-      throw new Error(`No start block for ${token.symbol}. Pass --from or set START_BLOCK. Later runs resume from the checkpoint.`);
-    }
-  }
 }
 
 async function persistMetrics(config, metrics, rotator, logger, mode) {

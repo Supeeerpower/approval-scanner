@@ -140,18 +140,38 @@ export function testConfig(dir, overrides = {}) {
   });
 }
 
-export function recordingMongo() {
+export function recordingMongo(initial = {}) {
   const events = [];
   const flushes = [];
+  const state = {
+    lastCompletedBlock: initial.lastCompletedBlock ?? null,
+    chunkSize: initial.chunkSize ?? null,
+  };
   return {
     events,
     flushes,
+    state,
     async open() {},
     async writeEvent(event, token) {
       events.push({ event, symbol: token.symbol });
     },
     async flush() {
       flushes.push(events.length);
+    },
+    async loadState() {
+      if (state.lastCompletedBlock == null) return null;
+      return { lastCompletedBlock: state.lastCompletedBlock, chunkSize: state.chunkSize };
+    },
+    async saveState(next) {
+      state.lastCompletedBlock = next.lastCompletedBlock;
+      state.chunkSize = next.chunkSize;
+    },
+    async clearState() {
+      state.lastCompletedBlock = null;
+      state.chunkSize = null;
+    },
+    async maxObservedBlock() {
+      return initial.maxObservedBlock ?? null;
     },
     async close() {},
   };

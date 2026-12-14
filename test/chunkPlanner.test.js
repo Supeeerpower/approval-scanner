@@ -53,6 +53,23 @@ test('chunk size shrinks, grows, and adapts after quiet windows', () => {
   assert.equal(plan.smallStreak, 0);
 });
 
+test('walking a multi-million-block span keeps one window at a time', () => {
+  const start = 149268;
+  const end = 20_000_000;
+  const chunkSize = 2000;
+  let cursor = start - 1;
+  let steps = 0;
+  let last = null;
+  while (cursor < end) {
+    const chunk = nextChunk(cursor, end, chunkSize);
+    last = chunk;
+    cursor = chunk.toBlock;
+    steps += 1;
+  }
+  assert.equal(last.toBlock, end);
+  assert.equal(steps, Math.ceil((end - start + 1) / chunkSize));
+});
+
 test('confirmed head stays behind the tip', () => {
   assert.equal(confirmedHead(100, 15), 85);
   assert.equal(confirmedHead(10, 15), 0);

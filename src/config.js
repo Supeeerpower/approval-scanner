@@ -29,6 +29,8 @@ export const DEFAULTS = {
   dataDir: 'data',
   logLevel: 'info',
   maxBodyBytes: 32 * 1024 * 1024,
+  startBlock: 149268,
+  logFilterMode: 'address_list',
 };
 
 const INT_FIELDS = [
@@ -50,6 +52,7 @@ const INT_FIELDS = [
   ['proactiveShrinkAt', 'PROACTIVE_SHRINK_AT', 1],
   ['growBelow', 'GROW_BELOW', 0],
   ['maxBodyBytes', 'MAX_BODY_BYTES', 1],
+  ['startBlock', 'START_BLOCK', 0],
 ];
 
 const LOG_LEVELS = new Set(['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'silent']);
@@ -110,6 +113,7 @@ export async function loadConfig({ cwd = process.cwd(), env = process.env, cli =
     endpoints,
     mongo: mongoSettings(fileMongo, env),
     ndjson: env.NDJSON ?? file.ndjson,
+    logFilterMode: env.LOG_FILTER_MODE ?? file.logFilterMode,
     dataDir: cli.dataDir ?? env.DATA_DIR ?? file.dataDir ?? DEFAULTS.dataDir,
     logLevel: env.LOG_LEVEL ?? file.logLevel ?? DEFAULTS.logLevel,
   }, { cwd, configPath });
@@ -151,6 +155,7 @@ export function normalizeConfig(input, { cwd = process.cwd() } = {}) {
     config.ndjson = parseBool(source.ndjson, 'ndjson');
   }
   config.mongo = normalizeMongo(source.mongo);
+  config.logFilterMode = normalizeLogFilterMode(source.logFilterMode);
   if (source.logLevel != null && source.logLevel !== '') {
     config.logLevel = String(source.logLevel).toLowerCase();
   }
@@ -202,6 +207,14 @@ function boolsFromEnv(env) {
   if (env.SQLITE != null && env.SQLITE !== '') out.sqlite = env.SQLITE;
   if (env.NDJSON != null && env.NDJSON !== '') out.ndjson = env.NDJSON;
   return out;
+}
+
+function normalizeLogFilterMode(value) {
+  const mode = String(value ?? 'address_list').trim().toLowerCase();
+  if (mode !== 'address_list' && mode !== 'topic_only') {
+    throw new Error('LOG_FILTER_MODE must be address_list or topic_only');
+  }
+  return mode;
 }
 
 function mongoSettings(fileMongo, env) {

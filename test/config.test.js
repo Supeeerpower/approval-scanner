@@ -61,6 +61,8 @@ test('shipped config is readable from the repo root', async () => {
   assert.equal(config.mongo.collectionPattern, '{symbol}_{yyyy}_{mm}');
   assert.equal(config.ndjson, false);
   assert.equal(config.fetchTimestamps, true);
+  assert.equal(config.startBlock, 149268);
+  assert.equal(config.logFilterMode, 'address_list');
   const symbols = config.tokens.map((token) => token.symbol);
   assert.deepEqual(symbols, ['USDT', 'USDC', 'WBNB', 'BTCB', 'DAI']);
 });
@@ -73,4 +75,5 @@ test('rejects duplicate tokens and a bad partition', () => {
     ],
   }), /duplicate/);
   assert.throws(() => normalizeConfig({ mongo: { partition: 'daily' } }), /partition/);
+  assert.throws(() => normalizeConfig({ logFilterMode: 'everything' }), /LOG_FILTER_MODE/);
 });
