@@ -1,0 +1,72 @@
+{
+  "chainId": 56,
+  "confirmations": 15,
+  "chunkSize": 2000,
+  "minChunkSize": 10,
+  "maxRps": 4,
+  "maxConcurrent": 2,
+  "maxAttempts": 5,
+  "backoffBaseMs": 500,
+  "backoffCapMs": 30000,
+  "circuitFailureThreshold": 3,
+  "circuitCooldownMs": 30000,
+  "rateLimitCooldownMs": 2000,
+  "requestTimeoutMs": 20000,
+  "pollIntervalMs": 3000,
+  "fetchTimestamps": true,
+  "timestampBatchSize": 20,
+  "maxBufferedEvents": 2000,
+  "proactiveShrinkAt": 8000,
+  "growBelow": 500,
+  "sqlite": false,
+  "ndjson": false,
+  "dataDir": "data",
+  "tokens": [
+    {
+      "symbol": "USDT",
+      "name": "BSC-USD",
+      "address": "0x55d398326f99059fF775485246999027B3197955",
+      "note": "Binance-Peg BSC-USD. Commonly treated as USDT on BSC.",
+      "decimals": 18
+    },
+    {
+      "symbol": "USDC",
+      "name": "Binance-Peg USDC",
+      "address": "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d",
+      "decimals": 18
+    },
+    {
+      "symbol": "WBNB",
+      "name": "Wrapped BNB",
+      "address": "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c",
+      "decimals": 18
+    },
+    {
+      "symbol": "BTCB",
+      "name": "Binance-Peg BTCB (WBTC peg)",
+      "address": "0x7130d2A12B9BCbFAe4f2634d864A1Ee1Ce3Ead9c",
+      "note": "Canonical BTC peg on BSC. This is BTCB, the asset most venues label as the WBTC peg. It is not Ethereum WBTC.",
+      "decimals": 18
+    },
+    {
+      "symbol": "WBTC",
+      "name": "Optional bridged WBTC",
+      "address": "",
+      "enabled": false,
+      "note": "Leave disabled unless you also track a specific bridged WBTC contract. Paste that address here and set enabled to true. BTCB above is the standard peg and stays configured either way."
+    },
+    {
+      "symbol": "DAI",
+      "name": "Binance-Peg DAI",
+      "address": "0x1aF3f329E8BE154074D8769D1fFa4Ee0270eD6a4",
+      "decimals": 18
+    }
+  ],
+  "mongo": {
+    "database": "bsc_approvals",
+    "partition": "monthly",
+    "collectionPattern": "{symbol}_{yyyy}_{mm}",
+    "batchSize": 500,
+    "flushMs": 2000
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "bsc-approval-scanner",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Streaming ERC-20 Approval scanner for BNB Smart Chain. MongoDB is the primary store.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env src/cli.js follow",
+    "scan": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env src/cli.js scan",
+    "follow": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env src/cli.js follow",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js",
+    "smoke": "node --disable-warning=ExperimentalWarning --test test/smoke.test.js",
+    "dry-run": "npm run smoke"
+  },
+  "dependencies": {
+    "ethers": "^6.15.0",
+    "mongodb": "^6.12.0",
+    "pino": "^9.6.0",
+    "pino-pretty": "^13.0.0"
+  }
+}

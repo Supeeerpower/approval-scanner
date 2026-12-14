@@ -1,3 +1,288 @@
-# New repo
+# BSC Approval Scanner
 
-This repo was created by a Cursor cloud agent.
+Streams ERC-20 `Approval` events from BNB Smart Chain (chain id 56) into MongoDB. Infura HTTP endpoints are rotated, rate limits back off, and a local checkpoint moves only after each block chunk has been acknowledged. The process writes as it goes: one RPC response and one bounded Mongo batch are in memory at a time.
+
+The event is `Approval(address indexed owner, address indexed spender, uint256 value)`.
+
+```text
+topic0 0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925
+```
+
+## What you need
+
+- Node.js 22 or newer
+- A MongoDB database the process can write to (local or Atlas)
+- One or more Infura project ids with BNB Smart Chain enabled
+
+This tool only reads public logs (`eth_chainId`, `eth_blockNumber`, `eth_getLogs`, and optionally `eth_getBlockByNumber`) and writes them locally. It does not send transactions.
+
+## Setup
+
+```bash
+cp .env.example .env
+npm install
+```
+
+Edit `.env`:
+
+```bash
+INFURA_BSC_URLS=https://bsc-mainnet.infura.io/v3/PROJECT_A,https://bsc-mainnet.infura.io/v3/PROJECT_B
+MONGODB_URI=mongodb://USER:PASSWORD@localhost:27017/?authSource=admin
+START_BLOCK=45000000
+```
+
+You can list project ids instead of full URLs. They expand with `INFURA_BSC_URL_TEMPLATE` (default `https://bsc-mainnet.infura.io/v3/{PROJECT_ID}`).
+
+```bash
+INFURA_PROJECT_IDS=PROJECT_A,PROJECT_B
+```
+
+If both are set, the scanner uses the combined list and drops exact duplicates. Project ids stay in the environment. A `config.json` value named `endpoints`, `mongo.uri`, or `mongoUri` is ignored.
+
+`MONGODB_AUTH_SOURCE` is appended when the URI does not already contain `authSource`.
+
+```bash
+MONGODB_URI=mongodb://USER:PASSWORD@localhost:27017
+MONGODB_AUTH_SOURCE=admin
+MONGODB_DB=bsc_approvals
+```
+
+Check the mocked path before using a real key:
+
+```bash
+npm test
+npm run smoke
+```
+
+## Tokens
+
+`config.json` is the token list. These are the shipped BSC addresses:
+
+| Symbol | Name | Address | Decimals |
+| --- | --- | --- | --- |
+| USDT | BSC-USD | `0x55d398326f99059fF775485246999027B3197955` | 18 |
+| USDC | Binance-Peg USDC | `0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d` | 18 |
+| WBNB | Wrapped BNB | `0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c` | 18 |
+| BTCB | Binance-Peg BTCB (WBTC peg) | `0x7130d2A12B9BCbFAe4f2634d864A1Ee1Ce3Ead9c` | 18 |
+| DAI | Binance-Peg DAI | `0x1aF3f329E8BE154074D8769D1fFa4Ee0270eD6a4` | 18 |
+
+DAI is the EIP-55 form of `0x1af3f329e8be154074d8769d1ffa4ee0270ed6a4`.
+
+BTCB is the standard BTC peg on BSC. The file also has a disabled `WBTC` entry. Paste a bridged WBTC address there and set `"enabled": true` when you want that contract scanned next to BTCB. Empty or `"enabled": false` entries are skipped.
+
+`decimals` is used only to fill `amountDecimal`. The raw uint256 is always stored in `amount` as a decimal string.
+
+Override the whole list without editing the file:
+
+```bash
+TOKENS_JSON='[{"symbol":"USDT","address":"0x55d398326f99059fF775485246999027B3197955","decimals":18}]'
+```
+
+## Commands
+
+```bash
+# Live tail: backfill from START_BLOCK (or the checkpoint), then poll the tip.
+npm start
+npm run follow
+
+# One historical pass. --from is inclusive. Omit --to to stop at the confirmed head.
+npm run scan -- --from 45000000 --to 45020000
+npm run scan -- --from 45000000 --to latest
+
+# Delete data/ and scan again from a new start block.
+npm run scan -- --reset --from 45000000 --to 45020000
+```
+
+`--from` / `START_BLOCK` is the first block when that token has no checkpoint cursor. `--to` / `END_BLOCK` is the last block of a historical scan. `latest` or an empty end block means the confirmed head (`tip - confirmations`).
+
+Pick the numbers from a BSC explorer. The first follow run needs a start block; later runs continue from `data/checkpoint.json`.
+
+## MongoDB
+
+Database default: `bsc_approvals`.
+
+### Partition strategy
+
+Collections are **monthly, one series per token**:
+
+```text
+USDT_2026_12
+USDC_2026_12
+WBNB_2026_12
+BTCB_2026_12
+DAI_2026_12
+```
+
+The month comes from the block timestamp in UTC. A chunk that crosses midnight on the 1st is split across the two month collections. Events whose timestamp could not be loaded go to `{symbol}_undated`.
+
+This is the default because Approval volume is large and a monthly collection keeps indexes bounded, can be archived or dropped on its own, and runs on one MongoDB node. A single forever-growing `USDT` collection would want a sharded cluster before the indexes and write rate become uncomfortable.
+
+Set a different layout in `config.json` or the environment:
+
+| Partition | Env | Collection pattern | Example |
+| --- | --- | --- | --- |
+| monthly (default) | `MONGODB_PARTITION=monthly` | `{symbol}_{yyyy}_{mm}` | `USDT_2026_12` |
+| weekly | `MONGODB_PARTITION=weekly` | `{symbol}_{yyyy}_w{ww}` | `USDT_2026_w50` |
+| one collection per token | `MONGODB_PARTITION=none` | `{symbol}` | `USDT`, `USDC`, `WBNB`, `BTCB`, `DAI` |
+
+`{yyyy}` on weekly partitions is the ISO week-year. Override the pattern with `MONGODB_COLLECTION_PATTERN` or `mongo.collectionPattern`. Names are limited to letters, digits, and underscores.
+
+`FETCH_TIMESTAMPS=true` (the default) loads block timestamps in batches of `TIMESTAMP_BATCH_SIZE` so the month is real. Set it to `false` only when you accept the `_undated` collection.
+
+### Document
+
+Camel case. `amount` is the raw uint256 as a decimal string, because the value can exceed `Number.MAX_SAFE_INTEGER`. `amountDecimal` is the same value divided by `10^decimals`, also as a string.
+
+```json
+{
+  "spender": "0x2222222222222222222222222222222222222222",
+  "owner": "0x1111111111111111111111111111111111111111",
+  "amount": "1000000000000000000",
+  "amountDecimal": "1",
+  "blockNumber": 45001000,
+  "timestamp": "2026-12-14T00:00:00.000Z",
+  "transactionHash": "0xabc...",
+  "logIndex": 3
+}
+```
+
+`timestamp` is a BSON Date. Inserts are idempotent: `bulkWrite` uses `updateOne` + `$setOnInsert` + `upsert`, `ordered: false`, with a unique index on `(transactionHash, logIndex)`. A resumed chunk writes the same approvals again and leaves the existing documents in place.
+
+### Indexes
+
+Created once per collection, the first time that collection is written:
+
+| Name | Key |
+| --- | --- |
+| `uniq_tx_log` | `{ transactionHash: 1, logIndex: 1 }` unique |
+| `owner_block` | `{ owner: 1, blockNumber: 1 }` |
+| `spender_block` | `{ spender: 1, blockNumber: 1 }` |
+| `block_number` | `{ blockNumber: 1 }` |
+| `timestamp` | `{ timestamp: 1 }` |
+
+### Batches
+
+`MONGODB_BATCH_SIZE` (default 500) is the largest array held for a collection. `MONGODB_FLUSH_MS` (default 2000) flushes a partial batch on a timer. Every chunk also flushes before the checkpoint moves. The in-memory map only holds those open batches (usually one or two months).
+
+### Queries
+
+```javascript
+use bsc_approvals
+
+db.USDT_2026_12.find({ owner: "0x1111111111111111111111111111111111111111" })
+  .sort({ blockNumber: -1 })
+  .limit(20)
+
+db.USDT_2026_12.find({
+  spender: "0x2222222222222222222222222222222222222222",
+  blockNumber: { $gte: 45000000, $lte: 45100000 }
+})
+
+db.USDT_2026_12.find({
+  timestamp: {
+    $gte: ISODate("2026-12-01T00:00:00Z"),
+    $lt: ISODate("2027-01-01T00:00:00Z")
+  }
+})
+```
+
+A range that crosses months reads each collection. Names for a UTC range are `{symbol}_{yyyy}_{mm}` from the start month through the end month. The helper `collectionNamesForRange` in `src/persist/mongoPartitions.js` builds that list.
+
+### When a month needs a cluster
+
+Keep monthly collections until one of them saturates a node. Then shard that collection:
+
+```javascript
+sh.enableSharding("bsc_approvals")
+sh.shardCollection("bsc_approvals.USDT_2026_12", { blockNumber: 1 })
+```
+
+`{ blockNumber: 1 }` matches range scans and keeps a token's history in order. If the hot query is an owner lookup spread across the whole history of one huge month, use `{ owner: "hashed", blockNumber: 1 }` instead. The unique key `{ transactionHash: 1, logIndex: 1 }` has to be prefixed by the shard key for a unique index on a sharded collection, so add `blockNumber` to that index before sharding if you still want uniqueness enforced by the cluster. The application upsert already dedupes on `(transactionHash, logIndex)`.
+
+## Checkpoint and resume
+
+`data/checkpoint.json` stores the last fully stored block per token, the adapted chunk size, and the NDJSON byte length when that sink is on. The file is written to a temp path, fsynced, and renamed.
+
+Order for each chunk:
+
+1. `eth_getLogs` for the token and block window.
+2. Optional timestamp batches.
+3. Mongo `bulkWrite` until the chunk is acknowledged.
+4. Optional NDJSON append and fsync.
+5. Atomic checkpoint update.
+
+A crash before step 5 leaves the cursor on the previous block. The next run repeats the chunk. Mongo upserts ignore rows already stored. If NDJSON was appended and the checkpoint was not, the next start truncates the file back to `ndjsonBytes`.
+
+Run the same command to resume. `--from` does not skip ahead of a checkpoint. To change the start block, use `--reset --from <block>`, which deletes the data directory (checkpoint, optional NDJSON, SQLite, metrics). Mongo collections are left as they are; the unique index covers the overlap.
+
+SIGINT and SIGTERM cancel the in-flight HTTP call. The checkpoint moves only after that chunk's Mongo batches are acknowledged. A stop during `eth_getLogs` or the timestamp batches leaves the cursor on the previous block, and the next run fetches the chunk again. A second signal stops the process immediately; the next start truncates a torn NDJSON tail and upserts any Mongo batch that was already acknowledged.
+
+Shallow reorgs are kept outside the scan window by `CONFIRMATIONS` (default 15). If the confirmed head falls behind the checkpoint, the scanner logs that and leaves the checkpoint in place.
+
+## Rate limits and chunk size
+
+| Knob | Default | Meaning |
+| --- | --- | --- |
+| `MAX_RPS` | 4 | Sustained requests per endpoint |
+| `GLOBAL_MAX_RPS` | `MAX_RPS * endpoints` | Cap across all keys |
+| `MAX_CONCURRENT` | 2 | In-flight HTTP calls, including timestamp batches |
+| `MAX_ATTEMPTS` | 5 | Tries for one RPC call across endpoints |
+| `BACKOFF_BASE_MS` | 500 | First backoff, then doubles |
+| `BACKOFF_CAP_MS` | 30000 | Ceiling, including jitter (0–20%) |
+| `CIRCUIT_FAILURE_THRESHOLD` | 3 | Consecutive failures before an endpoint is cooled down |
+| `CIRCUIT_COOLDOWN_MS` | 30000 | How long a tripped endpoint is skipped |
+| `RATE_LIMIT_COOLDOWN_MS` | 2000 | Pause after HTTP 429 (`Retry-After` can raise it, capped at 120s) |
+| `REQUEST_TIMEOUT_MS` | 20000 | Per-request timeout |
+| `CHUNK_SIZE` | 2000 | `eth_getLogs` block window |
+| `MIN_CHUNK_SIZE` | 10 | Smallest window before the scan stops on a range error |
+| `POLL_INTERVAL_MS` | 3000 | Follow-mode pause when caught up |
+| `MAX_BODY_BYTES` | 33554432 | Largest `eth_getLogs` body kept; larger bodies shrink the window |
+
+A 429 or a run of 5xx/network errors parks that endpoint and continues on the others. Backoff runs when the same endpoint would be retried immediately. Provider errors such as "more than 10000 results" or "query timeout" shrink the window by half, then grow it again after quiet chunks. The chunk cursor advances only after the Mongo ack and the checkpoint rename.
+
+Logs are JSON via pino (pretty when stdout is a terminal). Each committed chunk records the endpoint label (host and index, never the project id), block range, event count, and latency. `data/metrics.json` is the current process only: request counts per endpoint, chunks, events, shrinks, and circuit state. It is rewritten on each run.
+
+Redirects are rejected so a project id in the URL path is not forwarded.
+
+## Optional file sinks
+
+MongoDB is the store the checkpoint waits on. NDJSON and SQLite are off unless you turn them on.
+
+```bash
+NDJSON=true
+SQLITE=true
+```
+
+| Path | Contents |
+| --- | --- |
+| `data/approvals.ndjson` | One JSON object per approval. `value` is the uint256 string. |
+| `data/approvals.sqlite` | Same rows, `INSERT OR IGNORE` on `(transaction_hash, log_index)` |
+| `data/checkpoint.json` | Resume cursor |
+| `data/metrics.json` | Counters for this process |
+
+NDJSON lines are written to a temp file and appended after fsync. The file is a stream, not an array accumulated in RAM. With `SQLITE=true` the NDJSON file is written too, and both commit with the chunk.
+
+## Memory
+
+Peak use is one `eth_getLogs` body (capped by `MAX_BODY_BYTES`, and by Infura's result limit) plus a Mongo batch of at most `MONGODB_BATCH_SIZE` documents per open month. There is no map of historical approvals. Deduping is the Mongo unique index and, when enabled, the SQLite primary key. The only long-lived set is the names of collections that already have indexes, one entry per token per month.
+
+Tokens are scanned one after another so a second token does not allocate another log body.
+
+## Logs and progress
+
+```bash
+LOG_LEVEL=info
+LOG_PRETTY=false   # force JSON even on a terminal
+```
+
+On a terminal the scanner also prints a single updating status line to stderr.
+
+## Tests
+
+`npm test` uses a mocked RPC and a mocked Mongo driver. It does not call Infura or a database. It covers log decoding, the chunk planner, endpoint rotation and backoff, Mongo partition names and bounded batches, checkpoint ordering, resume, and the CLI's missing-config errors.
+
+```bash
+npm test
+npm run smoke
+npm run dry-run
+```
